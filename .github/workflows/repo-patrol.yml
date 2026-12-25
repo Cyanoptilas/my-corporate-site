@@ -1,0 +1,98 @@
+# 週1回リポジトリを見回り、対応が必要なものがあれば issue を1件作る（既にあれば更新する）。
+# 見る項目: デフォルトブランチの直近CIの失敗 / 7日以上開いたままのDependabot PR / Dependabotのセキュリティアラート
+name: リポジトリ見回り
+
+on:
+  schedule:
+    - cron: "0 0 * * 1" # 毎週月曜 9:00 JST
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+  issues: write
+  pull-requests: read
+  security-events: read
+
+concurrency:
+  group: repo-patrol
+  cancel-in-progress: false
+
+jobs:
+  patrol:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const LABEL = 'repo-patrol';
+            const TITLE = '週次の見回り: 対応が必要な項目があります';
+            const { data: info } = await github.rest.repos.get({ owner, repo });
+            const branch = info.default_branch;
+            const sections = [];
+
+            // 1. デフォルトブランチの直近CI（ワークフローごとに最新の完了分）
+            const { data: runs } = await github.rest.actions.listWorkflowRunsForRepo({ owner, repo, branch, status: 'completed', per_page: 100 });
+            const latest = new Map();
+            for (const run of runs.workflow_runs) {
+              if (run.name === context.workflow) continue;
+              if (!latest.has(run.workflow_id)) latest.set(run.workflow_id, run);
+            }
+            const failed = [...latest.values()].filter(r => ['failure', 'timed_out', 'startup_failure'].includes(r.conclusion));
+            if (failed.length) {
+              sections.push(`### ${branch} の直近CIが失敗しています\n` +
+                failed.map(r => `- [${r.name}](${r.html_url})（${r.created_at.slice(0, 10)}、${r.conclusion}）`).join('\n'));
+            }
+
+            // 2. 7日以上開いたままのDependabot PR
+            const pulls = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', per_page: 100 });
+            const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+            const stale = pulls.filter(p => p.user && p.user.login === 'dependabot[bot]' && new Date(p.created_at).getTime() < cutoff);
+            if (stale.length) {
+              sections.push('### 7日以上開いたままのDependabot PR\n' +
+                stale.map(p => `- #${p.number} ${p.title}（${p.created_at.slice(0, 10)}から）`).join('\n'));
+            }
+
+            // 3. Dependabotのセキュリティアラート（読めない場合は飛ばす）
+            try {
+              const alerts = await github.paginate(github.rest.dependabot.listAlertsForRepo, { owner, repo, state: 'open', per_page: 100 });
+              if (alerts.length) {
+                sections.push('### 未対応のDependabotアラート\n' +
+                  alerts.map(a => `- [${a.security_advisory.severity}] ${a.dependency.package.name}: ${a.security_advisory.summary}（[#${a.number}](${a.html_url})）`).join('\n'));
+              }
+            } catch (e) {
+              core.notice(`Dependabotアラートは読めなかったので飛ばしました（HTTP ${e.status}）。`);
+            }
+
+            const open = await github.paginate(github.rest.issues.listForRepo, { owner, repo, state: 'open', labels: LABEL, per_page: 100 });
+            const existing = open.find(i => !i.pull_request);
+
+            if (!sections.length) {
+              core.info('対応が必要な項目はありません。');
+              return;
+            }
+
+            const content = sections.join('\n\n');
+            const today = new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
+            const body = `${content}\n\n---\n最終確認: ${today}（「リポジトリ見回り」ワークフローが自動で更新します）\n<!-- repo-patrol -->`;
+
+            try {
+              await github.rest.issues.getLabel({ owner, repo, name: LABEL });
+            } catch (e) {
+              if (e.status !== 404) throw e;
+              await github.rest.issues.createLabel({ owner, repo, name: LABEL, color: 'd4c5f9', description: '週次の見回りで見つかった項目' });
+            }
+
+            if (existing) {
+              const before = (existing.body || '').split('\n---\n最終確認:')[0].trim();
+              await github.rest.issues.update({ owner, repo, issue_number: existing.number, body });
+              if (before !== content.trim()) {
+                await github.rest.issues.createComment({ owner, repo, issue_number: existing.number, body: `${today} の見回りで内容が変わったので、本文を更新しました。` });
+              }
+              core.info(`既存の issue #${existing.number} を更新しました。`);
+            } else {
+              const { data: created } = await github.rest.issues.create({ owner, repo, title: TITLE, body, labels: [LABEL] });
+              core.info(`issue #${created.number} を作りました。`);
+            }
